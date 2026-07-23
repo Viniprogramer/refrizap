@@ -2,6 +2,8 @@ import axios from "axios";
 import { randomUUID } from "crypto";
 import { config } from "../config.js";
 import type { NormalizedIncomingMessage } from "../types.js";
+import { executeWithIntegrationTelemetry } from "./integrationTelemetry.js";
+import { withRetry } from "../utils/resilience.js";
 
 function sanitizeNumber(raw: string): string {
   return raw.replace(/\D/g, "");
@@ -11,29 +13,51 @@ export async function sendTextMessage(to: string, text: string): Promise<void> {
   const number = sanitizeNumber(to);
 
   if (config.WHATSAPP_PROVIDER === "evolution") {
-    await axios.post(
-      `${config.WHATSAPP_API_URL.replace(/\/$/, "")}/message/sendText/${config.WHATSAPP_INSTANCE_ID}`,
-      {
-        number,
-        text
-      },
-      {
-        headers: {
-          apikey: config.WHATSAPP_API_TOKEN,
-          "Content-Type": "application/json"
+    await executeWithIntegrationTelemetry("whatsapp_send_evolution", () =>
+      withRetry(
+        async () =>
+          axios.post(
+            `${config.WHATSAPP_API_URL.replace(/\/$/, "")}/message/sendText/${config.WHATSAPP_INSTANCE_ID}`,
+            {
+              number,
+              text
+            },
+            {
+              timeout: config.HTTP_TIMEOUT_MS,
+              headers: {
+                apikey: config.WHATSAPP_API_TOKEN,
+                "Content-Type": "application/json"
+              }
+            }
+          ),
+        {
+          maxRetries: config.INTEGRATION_MAX_RETRIES,
+          baseDelayMs: config.INTEGRATION_RETRY_BASE_MS
         }
-      }
+      )
     );
 
     return;
   }
 
-  await axios.post(
-    `${config.WHATSAPP_API_URL.replace(/\/$/, "")}/instances/${config.WHATSAPP_INSTANCE_ID}/token/${config.WHATSAPP_API_TOKEN}/send-text`,
-    {
-      phone: number,
-      message: text
-    }
+  await executeWithIntegrationTelemetry("whatsapp_send_zapi", () =>
+    withRetry(
+      async () =>
+        axios.post(
+          `${config.WHATSAPP_API_URL.replace(/\/$/, "")}/instances/${config.WHATSAPP_INSTANCE_ID}/token/${config.WHATSAPP_API_TOKEN}/send-text`,
+          {
+            phone: number,
+            message: text
+          },
+          {
+            timeout: config.HTTP_TIMEOUT_MS
+          }
+        ),
+      {
+        maxRetries: config.INTEGRATION_MAX_RETRIES,
+        baseDelayMs: config.INTEGRATION_RETRY_BASE_MS
+      }
+    )
   );
 }
 

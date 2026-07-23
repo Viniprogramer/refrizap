@@ -1,17 +1,26 @@
+import { createLeadState } from "../ai/state/LeadState.js";
+import {
+  getLeadState,
+  saveLeadState,
+  deleteLeadState
+} from "../repositories/LeadStateRepository.js";
+
 import { randomUUID } from "crypto";
 import {
   getCompanyById,
+  getCompanyServicePrices,
   getConversationStatus,
   getRecentMessages,
   saveLead,
   saveMessage,
-  setConversationStatus,
-  tryRegisterMessageId
+  setConversationStatus
 } from "../db.js";
 import type { LeadPayload, NormalizedIncomingMessage } from "../types.js";
 import { dispatchLead } from "./destination.js";
-import { runRefriZapAgent, transcribeAudioFromUrl } from "./openai.js";
+import { transcribeAudioFromUrl } from "./openai.js";
+import { AIEngine } from "../ai/engine/AIEngine.js";
 import { uploadMediaAndGetPublicUrl } from "./storage.js";
+import { enrichLeadWithTriageQuality } from "./triageQuality.js";
 import { sendTextMessage } from "./whatsapp.js";
 
 function hasUrgentHandoffByText(text: string): boolean {
@@ -33,6 +42,22 @@ function buildFallbackLead(params: {
     cliente_nome: params.input.senderName,
     categoria_lead: `[${params.reason}]`,
     tipo_servico: "TRIAGEM MANUAL",
+    orcamento_faixa: "Nao coletado",
+    prazo_execucao: "Nao coletado",
+    decisor_compra: "Nao coletado",
+    equipamento_modelo: "Nao coletado",
+    capacidade_btu: "Nao coletado",
+    sintoma_principal: "Nao coletado",
+    local_problema: "Nao coletado",
+    impacto_urgencia: "Nao coletado",
+    diagnostico_provavel: "Nao coletado",
+    confianca_diagnostico: "baixa",
+    proximo_passo_recomendado: "Avaliacao tecnica humana",
+    necessita_handoff_humano: true,
+    ambiente_trabalho: "Nao coletado",
+    local_aparelho: "Nao coletado",
+    necessidade_escada_andaime: "Nao coletado",
+    foto_local_status: params.mediaUrl ? "Midia recebida" : "Sem foto do local",
     detalhes_dimensionamento: "Nao coletado automaticamente.",
     compatibilidade_gas: "Indefinido",
     logistica_altura: "Nao informado",
@@ -47,26 +72,34 @@ function buildFallbackLead(params: {
 async function finalizeHandoff(params: {
   input: NormalizedIncomingMessage;
   lead: LeadPayload;
+  forceHumanMode?: boolean;
 }): Promise<void> {
   const company = await getCompanyById(params.input.companyId);
   if (!company) throw new Error(`Empresa ${params.input.companyId} nao encontrada`);
 
+  const lead = enrichLeadWithTriageQuality(params.lead);
+
   await saveLead({
     companyId: params.input.companyId,
     whatsappNumber: params.input.from,
-    payload: params.lead
+    payload: lead
   });
 
   await dispatchLead({
     company,
-    lead: params.lead,
+    lead,
     customerWhatsapp: params.input.from
   });
 
-  await setConversationStatus(params.input.companyId, params.input.from, "human_mode");
+  const shouldHandoffToHuman = params.forceHumanMode ?? lead.necessita_handoff_humano !== false;
 
-  const closing =
-    "Perfeito. Triagem concluida e seu relatorio tecnico foi enviado. Um engenheiro humano assumira o chat em instantes.";
+  if (shouldHandoffToHuman) {
+    await setConversationStatus(params.input.companyId, params.input.from, "human_mode");
+  }
+
+  const closing = shouldHandoffToHuman
+    ? "Perfeito. Triagem concluida e seu relatorio tecnico foi enviado. Um engenheiro humano assumira o chat em instantes."
+    : "Perfeito. Triagem concluida com diagnostico preliminar e relatorio tecnico enviado para a equipe. Se quiser, sigo te ajudando por aqui.";
 
   await sendTextMessage(params.input.from, closing);
   await saveMessage({
@@ -78,12 +111,24 @@ async function finalizeHandoff(params: {
 }
 
 export async function processIncomingMessage(input: NormalizedIncomingMessage, rawPayload: unknown): Promise<void> {
-  const isNewMessage = await tryRegisterMessageId(input.companyId, input.messageId);
-  if (!isNewMessage) {
-    return;
-  }
-
   const status = await getConversationStatus(input.companyId, input.from);
+  let leadState = await getLeadState(
+  input.companyId,
+  input.from
+);
+
+if (!leadState) {
+  leadState = createLeadState(
+    input.companyId,
+    input.from
+  );
+
+  await saveLeadState(
+    input.companyId,
+    input.from,
+    leadState
+  );
+}
   if (status === "human_mode") {
     return;
   }
@@ -129,7 +174,7 @@ export async function processIncomingMessage(input: NormalizedIncomingMessage, r
       text,
       reason: "HANDOFF DOCUMENTO"
     });
-    await finalizeHandoff({ input, lead });
+    await finalizeHandoff({ input, lead, forceHumanMode: true });
     return;
   }
 
@@ -140,7 +185,7 @@ export async function processIncomingMessage(input: NormalizedIncomingMessage, r
       text,
       reason: "HANDOFF HUMANO"
     });
-    await finalizeHandoff({ input, lead });
+    await finalizeHandoff({ input, lead, forceHumanMode: true });
     return;
   }
 
@@ -155,12 +200,23 @@ export async function processIncomingMessage(input: NormalizedIncomingMessage, r
     limit: 12
   });
 
-  const aiResult = await runRefriZapAgent({
-    company,
-    customerMessage: text,
-    history,
-    mediaUrl: publicMediaUrl
-  });
+  const servicePrices = await getCompanyServicePrices(input.companyId);
+
+ const engine = new AIEngine();
+const aiResult = await engine.process({
+  leadState,
+  company,
+  servicePrices,
+  customerMessage: text,
+  history,
+  mediaUrl: publicMediaUrl
+});
+
+await saveLeadState(
+  input.companyId,
+  input.from,
+  aiResult.leadState
+);
 
   if (aiResult.lead) {
     if (!aiResult.lead.url_documento_midia && publicMediaUrl) {
