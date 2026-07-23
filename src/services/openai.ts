@@ -6,11 +6,11 @@ import OpenAI from "openai";
 import { toFile } from "openai/uploads";
 import { randomUUID } from "crypto";
 import { config } from "../config.js";
-import { REFRIZAP_SYSTEM_PROMPT } from "../prompts/systemPrompt.js";
 import type { Company, LeadPayload, ServicePrice } from "../types.js";
 import { downloadMedia } from "./storage.js";
 import { executeWithIntegrationTelemetry } from "./integrationTelemetry.js";
 import { withRetry } from "../utils/resilience.js";
+import type { LeadState } from "../ai/state/LeadState.js";
 
 const openai = new OpenAI({ apiKey: config.OPENAI_API_KEY });
 
@@ -101,16 +101,18 @@ export async function transcribeAudioFromUrl(url: string, mimeType = "audio/ogg"
 export async function runRefriZapAgent(params: {
   company: Company;
   servicePrices: ServicePrice[];
+  leadState: LeadState;
   customerMessage: string;
   history: Array<{ direction: string; content: string | null }>;
   mediaUrl?: string;
-}): Promise<Promise<OpenAIAgentResult> > {
+}): Promise<OpenAIAgentResult> {
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
   {
     role: "system",
     content: PromptBuilder.build(
       params.company,
-      params.servicePrices
+      params.servicePrices,
+      params.leadState
     )
   }
 ];
@@ -130,37 +132,27 @@ export async function runRefriZapAgent(params: {
 
   messages.push({ role: "user", content: userContent });
 
-  const completion = await executeWithIntegrationTelemetry("openai_chat", () =>
-    withRetry(
-      async () =>
-        openai.chat.completions.create({
-          model: config.OPENAI_MODEL,
-          temperature: 0.2,
-          messages,
-          tools,
-          tool_choice: "auto"
-        }),
-      {
-        maxRetries: config.INTEGRATION_MAX_RETRIES,
-        baseDelayMs: config.INTEGRATION_RETRY_BASE_MS
-      }
-    )
-  );
+  const completion = await createChatCompletion({
+    model: config.OPENAI_MODEL,
+    temperature: 0.2,
+    messages,
+    tools,
+    tool_choice: "auto",
+    stream: false
+  });
+
+  if (!("choices" in completion)) {
+    return { text: "Nao consegui processar agora. Pode repetir, por favor?" };
+  }
 
   const choice = completion.choices[0]?.message;
   if (!choice) {
     return { text: "Nao consegui processar agora. Pode repetir, por favor?" };
   }
 
-  const functionCall = choice.tool_calls?.find(
-    (call): call is OpenAI.Chat.Completions.ChatCompletionMessageFunctionToolCall =>
-      call.type === "function" && call.function.name === "criar_lead_planilha"
-  );
-
-  if (functionCall?.function.arguments) {
-    const parsed = JSON.parse(functionCall.function.arguments) as LeadPayload;
-    return { lead: parsed };
-  }
-
-  return { text: choice.content ?? "Perfeito. Pode me passar mais um detalhe para eu concluir sua triagem?" };
+  const parsed = ResponseParser.parse(choice);
+  return {
+    text: parsed.text,
+    lead: parsed.lead
+  };
 }

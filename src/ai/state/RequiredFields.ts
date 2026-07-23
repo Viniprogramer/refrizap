@@ -1,4 +1,4 @@
-import { ServiceType } from "./ LeadState.js";
+import type { ServiceType } from "./LeadState.js";
 
 export const REQUIRED_FIELDS: Record<ServiceType, string[]> = {
   unknown: [],
